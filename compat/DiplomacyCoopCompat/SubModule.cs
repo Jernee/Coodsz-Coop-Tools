@@ -1,8 +1,11 @@
 using System;
+using System.Collections;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using HarmonyLib;
 using TaleWorlds.CampaignSystem;
+using TaleWorlds.CampaignSystem.Election;
 using TaleWorlds.Library;
 using TaleWorlds.Localization;
 using TaleWorlds.MountAndBlade;
@@ -47,6 +50,43 @@ namespace DiplomacyCoopCompat
             foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
                 TryPatch(assembly);
             Coop.ModulesLoaded();
+            // A method that names a Coop type fails at JIT time when Coop is not loaded (single player),
+            // which is why every Coop-facing call sits inside a try/catch.
+            try { CoopNet.Sync(); }
+            catch { }
+        }
+
+        internal static Assembly DiplomacyAssembly;
+
+        // The game thread, every frame: the bridge follows Coop's session, and the mirror pushes or
+        // asks from here, never from the network thread.
+        protected override void OnApplicationTick(float dt)
+        {
+            base.OnApplicationTick(dt);
+            try
+            {
+                CoopNet.Sync();
+                WarExhaustionSync.Tick();
+            }
+            catch (Exception ex)
+            {
+                Log("Coop tick failed: " + (ex.InnerException ?? ex).Message);
+            }
+        }
+
+        // The host's own MCM setting, so a client shows war exhaustion only if the host wants it.
+        internal static bool WarExhaustionEnabledByHost()
+        {
+            try
+            {
+                var settings = TypeIn(DiplomacyAssembly, "Diplomacy.Settings");
+                var property = settings == null ? null : AccessTools.Property(settings, "EnableWarExhaustion");
+                return property == null || (bool)property.GetValue(null, null);
+            }
+            catch
+            {
+                return true;
+            }
         }
 
         private static void TryPatch(Assembly assembly)
@@ -59,6 +99,7 @@ namespace DiplomacyCoopCompat
                     return;
                 _patched = true;
             }
+            DiplomacyAssembly = assembly;
 
             try
             {
@@ -98,31 +139,32 @@ namespace DiplomacyCoopCompat
         }
     }
 
-    // Reads Coop's own state:
-    // - GameInterface.ContainerProvider._lifetimeScope (Coop 0.1.6) or _active (Coop 0.1.7) is
-    //   set while a co-op session runs (host or join) and cleared when it ends.
-    // - Common.ModInformation.IsServer tells the server from a player.
-    // If a future Coop renames these, the patch assumes a running session on a player's PC,
-    // which is the safe side (the old v1.0.0 behaviour).
+    // Reads Coop's own state live, so a second session in the same process is seen and a session that
+    // ends stops counting as one.
+    //
+    // InSession comes from GameInterface.ContainerProvider.TryGetContainer, the accessor Coop's own
+    // patches use; IsServer from Common.ModInformation.IsServer. If the probe fails the answer stays
+    // "no session": an unknown Coop build then leaves Diplomacy exactly as it is in single player,
+    // which is far better than switching the mod off on a host that is supposed to run it.
     internal static class Coop
     {
-        private static bool _resolved;
-        private static bool _modulesLoaded;
+        private static bool _probed;
         private static bool _coopLoaded;
-        private static FieldInfo _scope;
+        private static MethodInfo _tryGetContainer;
         private static PropertyInfo _isServer;
+        private static DateTime _nextProbe = DateTime.MinValue;
 
         public static bool InSession
         {
             get
             {
-                Resolve();
-                if (!_coopLoaded)
+                Probe();
+                if (!_coopLoaded || _tryGetContainer == null)
                     return false;
-                if (_scope == null)
-                    return true;
-                try { return _scope.GetValue(null) != null; }
-                catch { return true; }
+
+                var args = new object[] { null };
+                try { return _tryGetContainer.Invoke(null, args) is bool found && found; }
+                catch { return false; }
             }
         }
 
@@ -130,28 +172,25 @@ namespace DiplomacyCoopCompat
         {
             get
             {
-                Resolve();
-                if (_isServer == null)
-                    return false;
-                try { return (bool)_isServer.GetValue(null, null); }
+                Probe();
+                try { return _isServer != null && (bool)_isServer.GetValue(null, null); }
                 catch { return false; }
             }
-        }
-
-        // Every module's DLLs are loaded by now; without Coop the answer stays "no session".
-        public static void ModulesLoaded()
-        {
-            _modulesLoaded = true;
-            Resolve();
         }
 
         public static bool OnPlayerPc => InSession && !IsServer;
         public static bool OnServer => InSession && IsServer;
 
-        private static void Resolve()
+        // Every module's DLLs are loaded by now; probe again if the first attempt was too early.
+        public static void ModulesLoaded() => Probe();
+
+        private static void Probe()
         {
-            if (_resolved)
+            if (_probed)
                 return;
+            if (DateTime.UtcNow < _nextProbe)
+                return;
+            _nextProbe = DateTime.UtcNow.AddSeconds(5);
 
             Type container = null, info = null;
             var coop = false;
@@ -160,53 +199,64 @@ namespace DiplomacyCoopCompat
                 string name;
                 try { name = assembly.GetName().Name ?? ""; }
                 catch { continue; }
+
                 if (name == "GameInterface")
                 {
                     coop = true;
-                    container = container ?? SubModule.TypeIn(assembly, "GameInterface.ContainerProvider");
+                    container ??= SubModule.TypeIn(assembly, "GameInterface.ContainerProvider");
                 }
                 else if (name == "Coop.Core" || (name == "Coop" && SubModule.TypeIn(assembly, "Coop.CoopMod") != null))
                 {
                     coop = true;
                 }
-                if (info == null && name == "Common")
-                    info = SubModule.TypeIn(assembly, "Common.ModInformation");
+                else if (name == "Common")
+                {
+                    info ??= SubModule.TypeIn(assembly, "Common.ModInformation");
+                }
             }
 
-            if (!coop)
+            if (!coop || container == null)
             {
-                // Before the main menu Coop may simply not be loaded yet; look again later.
-                if (_modulesLoaded)
-                    _resolved = true;
+                if (!coop)
+                    SubModule.Log("Coop is not loaded; Diplomacy is unmodified.");
+                else
+                    SubModule.Log("Coop's ContainerProvider was not found; Diplomacy is left unmodified.");
+                _probed = true;
+                _coopLoaded = false;
                 return;
             }
 
-            // Coop's Common.dll can load a moment after GameInterface; until every module is loaded, wait for it
-            // instead of settling on "a player's PC" for good.
-            if (info == null && !_modulesLoaded)
-                return;
-
-            _coopLoaded = true;
-            const BindingFlags staticField = BindingFlags.Static | BindingFlags.NonPublic;
             try
             {
-                _scope = container == null ? null
-                    : container.GetField("_lifetimeScope", staticField) ?? container.GetField("_active", staticField);
+                foreach (var method in container.GetMethods(BindingFlags.Public | BindingFlags.Static))
+                {
+                    if (method.Name == "TryGetContainer" && method.GetParameters().Length == 1
+                        && method.GetParameters()[0].ParameterType.IsByRef)
+                    {
+                        _tryGetContainer = method;
+                        break;
+                    }
+                }
             }
-            catch { _scope = null; }
+            catch { _tryGetContainer = null; }
+
             try { _isServer = info == null ? null : AccessTools.Property(info, "IsServer"); }
             catch { _isServer = null; }
-            if (_scope == null || _isServer == null)
-                SubModule.Log("Could not read Coop's session state; assuming a player's PC in a session.");
-            _resolved = true;
+
+            _coopLoaded = _tryGetContainer != null && _isServer != null;
+            _probed = true;
+            if (!_coopLoaded)
+                SubModule.Log("Coop's session state could not be read; Diplomacy is left unmodified.");
         }
     }
 
     internal static class Patches
     {
         public const string MessengerReason = "Messengers don't work in co-op. Go and talk to the lord in person.";
-        public const string DirectActionReason = "In co-op, use the game's own Propose buttons. Diplomacy's direct actions would only change your PC.";
+        public const string VoteReason = "Proposes it to your kingdom. The kingdom votes and the host applies the result.";
+
         public const string PactReason = "Non-aggression pacts don't work in co-op yet.";
+        public const string BreakAllianceReason = "Breaking an alliance isn't supported in co-op yet. Ask the other kingdom to end it.";
         public const string GrantFiefReason = "In co-op, give fiefs with Kingdom > Fiefs > Gift.";
         public const string ReturnFiefReason = "Returning fiefs doesn't work in co-op yet.";
         public const string DonateGoldReason = "Donating gold doesn't work in co-op yet.";
@@ -215,14 +265,19 @@ namespace DiplomacyCoopCompat
         private static MethodInfo _acceptPeace;
         private static MethodInfo _peaceProposalSent;
         private static PropertyInfo _eventsInstance;
+        private static Assembly _diplomacy;
 
         public static int Apply(Harmony harmony, Assembly diplomacy)
         {
             var count = 0;
+            _diplomacy = diplomacy;
 
             // Both sides: features Coop can't sync.
             var settings = SubModule.TypeIn(diplomacy, "Diplomacy.Settings");
-            count += Postfix(harmony, settings, "get_EnableWarExhaustion", nameof(FalseInSession));
+            // War exhaustion is on in every co-op session: the server computes it, the PCs render the
+            // server's numbers from a snapshot (WarExhaustionSync). Leaving the local setting off on a
+            // PC would remove the panel, so the session pins it.
+            count += Postfix(harmony, settings, "get_EnableWarExhaustion", nameof(WarExhaustionFollowsHost));
             count += Postfix(harmony, settings, "get_EnableFiefFirstRight", nameof(FalseInSession));
             count += Postfix(harmony, settings, "get_EnableKingdomElimination", nameof(FalseInSession));
             // Diplomacy 1.5.4+: "Return Fief" hands a settlement back from the diplomacy screen, which would
@@ -233,16 +288,23 @@ namespace DiplomacyCoopCompat
 
             count += PatchMessengers(harmony, diplomacy);
 
-            // Players' PCs: Diplomacy buttons that only change that PC.
+            // Players' PCs: Diplomacy's war and peace buttons become proposals the server votes on.
+            // Coop cannot run DeclareWarAction / MakePeaceAction on a client (it drops them and waits
+            // for the server), but Kingdom.AddDecision IS a supported client request: its prefix sends
+            // DecisionAdded and the server resolves one vote for everyone. So the button only has to
+            // ask for the vanilla decision instead of applying the action locally.
             var truce = SubModule.TypeIn(diplomacy, "Diplomacy.ViewModelMixin.KingdomTruceItemVMMixin");
-            count += Postfix(harmony, truce, "UpdateActionAvailability", nameof(TruceButtonsOff));
-            count += Prefix(harmony, truce, "ExecuteDirectAction", nameof(BlockDirectAction));
+            count += Postfix(harmony, truce, "UpdateActionAvailability", nameof(TruceNapButtonOff));
+            count += Prefix(harmony, truce, "ExecuteDirectAction", nameof(TruceActionAsProposal));
             count += Prefix(harmony, truce, "ProposeNonAggressionPact", nameof(BlockPact));
             count += Prefix(harmony, truce, "ExecuteReturnFief", nameof(BlockReturnFief));
 
             var war = SubModule.TypeIn(diplomacy, "Diplomacy.ViewModelMixin.KingdomWarItemVMMixin");
-            count += Postfix(harmony, war, "UpdateActionAvailability", nameof(WarButtonOff));
-            count += Prefix(harmony, war, "ExecuteDirectAction", nameof(BlockDirectAction));
+            count += Prefix(harmony, war, "ExecuteDirectAction", nameof(WarActionAsProposal));
+
+            // Both buttons only ever open a vote now, so their tooltip says that.
+            count += Postfix(harmony, truce, "UpdateActionAvailability", nameof(VoteButtonHint));
+            count += Postfix(harmony, war, "UpdateActionAvailability", nameof(VoteButtonHint));
 
             count += Prefix(harmony, SubModule.TypeIn(diplomacy, "Diplomacy.Actions.GrantFiefAction"), "CanGrantFief", nameof(CannotGrantFief));
             count += Prefix(harmony, SubModule.TypeIn(diplomacy, "Diplomacy.ViewModelMixin.KingdomClanVMMixin"), "GrantFief", nameof(BlockGrantFief));
@@ -271,6 +333,20 @@ namespace DiplomacyCoopCompat
             count += Prefix(harmony, peace, "CreatePeaceInquiry", nameof(ServerDeclinesPeaceOffer));
             count += Prefix(harmony, SubModule.TypeIn(diplomacy, "Diplomacy.DiplomaticAction.NonAggressionPact.FormNonAggressionPactAction"), "ShowPlayerInquiry", nameof(SkipOnServer));
             count += Prefix(harmony, SubModule.TypeIn(diplomacy, "Diplomacy.DiplomaticAction.NonAggressionPactAgreement"), "NotifyExpired", nameof(SkipOnServer));
+
+            // War exhaustion last, and separately guarded: it is the only part that needs Coop's own
+            // assemblies, and a failure there must not cost the hooks above.
+            try
+            {
+                WarExhaustionSync.Apply(harmony,
+                    SubModule.TypeIn(diplomacy, "Diplomacy.WarExhaustion.WarExhaustionManager"),
+                    SubModule.TypeIn(diplomacy, "Diplomacy.CampaignBehaviors.WarExhaustionBehavior"));
+            }
+            catch (Exception ex)
+            {
+                SubModule.Log("War exhaustion sync disabled: " + (ex.InnerException ?? ex).Message);
+            }
+
             return count;
         }
 
@@ -374,10 +450,24 @@ namespace DiplomacyCoopCompat
 
         // ---- Both sides ----
 
+        // A player's PC shows war exhaustion only if the host enabled it; the host keeps its own answer.
+        private static void WarExhaustionFollowsHost(ref bool __result)
+        {
+            if (!Coop.OnPlayerPc)
+                return;
+            __result = WarExhaustionSync.HostEnabled;
+        }
+
         private static void FalseInSession(ref bool __result)
         {
             if (Coop.InSession)
                 __result = false;
+        }
+
+        private static void TrueInSession(ref bool __result)
+        {
+            if (Coop.InSession)
+                __result = true;
         }
 
         private static void ZeroInSession(ref float __result)
@@ -418,18 +508,242 @@ namespace DiplomacyCoopCompat
 
         // ---- Players' PCs ----
 
-        private static void TruceButtonsOff(object __instance)
+        // NAP stays unavailable: a pact is Diplomacy state that Coop never replicates, so it would
+        // only exist on the PC that signed it. War and peace are now proposals voted by the whole
+        // kingdom, so those buttons stay enabled.
+        private static void TruceNapButtonOff(object __instance)
         {
             if (!Coop.OnPlayerPc)
                 return;
-            SetButton(__instance, "IsDirectActionEnabled", "DirectActionHint", DirectActionReason);
             SetButton(__instance, "IsNonAggressionPactAvailable", "NonAggressionPactHint", PactReason);
         }
 
-        private static void WarButtonOff(object __instance)
+        // Diplomacy advertises a direct action and its price. In a session the button only opens a
+        // kingdom vote, so the tooltip says that instead.
+        private static void VoteButtonHint(object __instance)
         {
-            if (Coop.OnPlayerPc)
-                SetButton(__instance, "IsDirectActionEnabled", "DirectActionHint", DirectActionReason);
+            if (!Coop.InSession)
+                return;
+
+            try
+            {
+                var hintType = SubModule.TypeIn(SubModule.DiplomacyAssembly, "Diplomacy.Compat.HintViewModel");
+                var create = hintType?.GetMethods(BindingFlags.Public | BindingFlags.Static)
+                    .FirstOrDefault(m => m.Name == "Create" && m.GetParameters().Length == 1
+                                         && m.GetParameters()[0].ParameterType == typeof(string));
+                if (create == null)
+                    return;
+
+                var hint = create.Invoke(null, new object[] { VoteReason });
+                __instance.GetType().GetProperty("DirectActionHint")?.SetValue(__instance, hint, null);
+            }
+            catch (Exception ex)
+            {
+                SubModule.Log("Could not set the vote hint: " + ex.Message);
+            }
+        }
+
+        // Diplomacy's truce item button: "Declare War", or "Break Alliance" while allied.
+        private static bool TruceActionAsProposal(object __instance)
+        {
+            if (!Coop.InSession)
+                return true;
+
+            if (HasAlliance(__instance))
+            {
+                Tell(BreakAllianceReason);
+                return false;
+            }
+
+            var kingdom = KingdomField(__instance, "_faction1");
+            var other = KingdomField(__instance, "_faction2");
+            if (kingdom == null || other == null)
+                return false;
+
+            ProposeWar(kingdom, other);
+            Refresh(__instance);
+            return false;
+        }
+
+        // Diplomacy's war item button: "Make Peace".
+        private static bool WarActionAsProposal(object __instance)
+        {
+            if (!Coop.InSession)
+                return true;
+
+            var kingdom = KingdomField(__instance, "_faction1");
+            var other = KingdomField(__instance, "_faction2");
+            if (kingdom == null || other == null)
+                return false;
+
+            ProposePeace(kingdom, other);
+            Refresh(__instance);
+            return false;
+        }
+
+        // Kingdom.AddDecision reaches the server from a client (Coop's KingdomInterface.AddDecisionPrefix
+        // publishes DecisionAdded), and the server's vote manager resolves the outcome for everyone, so
+        // this is the one war/peace request path that works without a message of our own.
+        private static void ProposeWar(Kingdom kingdom, Kingdom other)
+        {
+            var proposer = Clan.PlayerClan;
+            if (proposer == null || proposer.Kingdom != kingdom)
+            {
+                Tell("You are not a member of this kingdom, so you cannot propose war.");
+                return;
+            }
+
+            if (IsMercenary(proposer))
+            {
+                Tell("A mercenary clan cannot propose war.");
+                return;
+            }
+
+            if (kingdom.IsAtWarWith(other))
+            {
+                Tell("Your kingdom is already at war with " + other.Name + ".");
+                return;
+            }
+
+            if (HasDecisionAgainst(kingdom, other, peace: false))
+            {
+                Tell("A war proposal is already before the kingdom.");
+                return;
+            }
+
+            try
+            {
+                kingdom.AddDecision(new DeclareWarDecision(proposer, other), false);
+                Tell("War proposed. Your kingdom votes on it.");
+            }
+            catch (Exception ex)
+            {
+                SubModule.Log("Declare war proposal failed: " + (ex.InnerException ?? ex).Message);
+                Tell("The war proposal could not be made.");
+            }
+        }
+
+        private static void ProposePeace(Kingdom kingdom, Kingdom other)
+        {
+            var proposer = Clan.PlayerClan;
+            if (proposer == null || proposer.Kingdom != kingdom)
+            {
+                Tell("You are not a member of this kingdom, so you cannot propose peace.");
+                return;
+            }
+
+            if (IsMercenary(proposer))
+            {
+                Tell("A mercenary clan cannot propose peace.");
+                return;
+            }
+
+            if (!kingdom.IsAtWarWith(other))
+            {
+                Tell("Your kingdom is not at war with " + other.Name + ".");
+                return;
+            }
+
+            if (HasDecisionAgainst(kingdom, other, peace: true))
+            {
+                Tell("A peace proposal is already before the kingdom.");
+                return;
+            }
+
+            try
+            {
+                // Diplomacy's own peace terms (reparations, tribute, fief returns) are applied by its
+                // MakePeaceKingdomDecision patch when the server resolves the vote; only the daily
+                // tribute has to travel with the proposal, as the mod's peace UI computes it today.
+                var decision = new MakePeaceKingdomDecision(proposer, other, Tribute(kingdom, other),
+                    (int)CampaignTime.DaysInYear * 5);
+                kingdom.AddDecision(decision, false);
+                Tell("Peace proposed. Your kingdom votes on it.");
+            }
+            catch (Exception ex)
+            {
+                SubModule.Log("Peace proposal failed: " + (ex.InnerException ?? ex).Message);
+                Tell("The peace proposal could not be made.");
+            }
+        }
+
+        private static readonly HashSet<string> _missingFields = new HashSet<string>();
+
+        private static Kingdom KingdomField(object viewModel, string fieldName)
+        {
+            try
+            {
+                var field = AccessTools.Field(viewModel.GetType(), fieldName);
+                if (field == null)
+                {
+                    if (_missingFields.Add(viewModel.GetType().Name + "." + fieldName))
+                        SubModule.Log(viewModel.GetType().Name + "." + fieldName + " was not found; the war/peace buttons stay inert.");
+                    return null;
+                }
+
+                return field.GetValue(viewModel) as Kingdom;
+            }
+            catch { return null; }
+        }
+
+        private static bool IsMercenary(object clan)
+        {
+            try { return AccessTools.Property(clan.GetType(), "IsMercenary")?.GetValue(clan, null) is bool mercenary && mercenary; }
+            catch { return false; }
+        }
+
+        // Vanilla refuses a second decision of the same kind against the same kingdom; mirrored here so
+        // a player gets that answer before sending anything.
+        private static bool HasDecisionAgainst(Kingdom kingdom, Kingdom other, bool peace)
+        {
+            try
+            {
+                var decisions = AccessTools.Property(kingdom.GetType(), "UnresolvedDecisions")?.GetValue(kingdom, null) as IEnumerable;
+                if (decisions == null)
+                    return false;
+
+                var wanted = peace ? "MakePeaceKingdomDecision" : "DeclareWarDecision";
+                foreach (var decision in decisions)
+                {
+                    if (decision == null || decision.GetType().Name != wanted)
+                        continue;
+                    if (ReferenceEquals(AccessTools.Property(decision.GetType(), "Kingdom")?.GetValue(decision, null), other))
+                        return true;
+                }
+            }
+            catch
+            {
+            }
+
+            return false;
+        }
+
+        private static bool HasAlliance(object viewModel)
+        {
+            try
+            {
+                var model = AccessTools.Property(viewModel.GetType(), "ViewModel")?.GetValue(viewModel, null);
+                var property = model == null ? null : AccessTools.Property(model.GetType(), "HasAlliance");
+                return property != null && property.GetValue(model, null) is bool allied && allied;
+            }
+            catch { return false; }
+        }
+
+        private static void Refresh(object viewModel)
+        {
+            try { AccessTools.Method(viewModel.GetType(), "OnRefresh")?.Invoke(viewModel, null); }
+            catch (Exception ex) { SubModule.Log("Could not refresh the diplomacy item: " + ex.Message); }
+        }
+
+        // Diplomacy.Helpers.TributeHelper.GetDailyTribute(kingdom, otherKingdom); 0 if the mod moved it.
+        private static int Tribute(Kingdom kingdom, Kingdom other)
+        {
+            var type = _diplomacy == null ? null : SubModule.TypeIn(_diplomacy, "Diplomacy.Helpers.TributeHelper");
+            var method = type == null ? null : Safe(() => AccessTools.Method(type, "GetDailyTribute"));
+            if (method == null)
+                return 0;
+            try { return (int)method.Invoke(null, new object[] { kingdom, other }); }
+            catch { return 0; }
         }
 
         // Greys a Diplomacy button out and puts the reason in its tooltip. The tooltip type
@@ -462,7 +776,6 @@ namespace DiplomacyCoopCompat
             return constructor.Invoke(args);
         }
 
-        private static bool BlockDirectAction() => Block(DirectActionReason);
         private static bool BlockPact() => Block(PactReason);
         private static bool BlockGrantFief() => Block(GrantFiefReason);
         private static bool BlockReturnFief() => Block(ReturnFiefReason);
@@ -471,7 +784,7 @@ namespace DiplomacyCoopCompat
 
         private static bool Block(string reason)
         {
-            if (!Coop.OnPlayerPc)
+            if (!Coop.InSession)
                 return true;
             Tell(reason);
             return false;
@@ -480,7 +793,7 @@ namespace DiplomacyCoopCompat
         // CanGrantFief(Clan targetClan, out string reason)
         private static bool CannotGrantFief(ref bool __result, ref string reason)
         {
-            if (!Coop.OnPlayerPc)
+            if (!Coop.InSession)
                 return true;
             reason = GrantFiefReason;
             __result = false;

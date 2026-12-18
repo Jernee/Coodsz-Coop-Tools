@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Round-trip check for the two messages the war exhaustion sync sends, using the protobuf-net
+       build Coop ships. Run it after building the module; it needs no game and no campaign.
+       dotnet run -c Release in tests\WireFormat with -p:CoopBin pointed at Coop's client bin. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <AssemblyName>WireFormat</AssemblyName>
+    <RootNamespace>WireFormat</RootNamespace>
+    <CoopBin Condition="'$(CoopBin)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Mount &amp; Blade II Bannerlord\Modules\Coop\bin\Win64_Shipping_Client</CoopBin>
+    <ModuleDll Condition="'$(ModuleDll)' == ''">$(MSBuildThisFileDirectory)..\..\bin\Release\Diplomacy.CoopCompat.dll</ModuleDll>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Diplomacy.CoopCompat"><HintPath>$(ModuleDll)</HintPath></Reference>
+    <!-- The harness runs alone, so these are copied next to it; the module itself never copies them. -->
+    <Reference Include="Common"><HintPath>$(CoopBin)\Common.dll</HintPath></Reference>
+    <Reference Include="protobuf-net"><HintPath>$(CoopBin)\protobuf-net.dll</HintPath></Reference>
+    <Reference Include="protobuf-net.Core"><HintPath>$(CoopBin)\protobuf-net.Core.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>

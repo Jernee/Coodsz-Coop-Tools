@@ -13,15 +13,25 @@
     <GameFolder Condition="'$(GameFolder)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Mount &amp; Blade II Bannerlord</GameFolder>
     <HarmonyFolder Condition="'$(HarmonyFolder)' == ''">C:\Program Files (x86)\Steam\steamapps\workshop\content\261550\2859188632</HarmonyFolder>
     <GameBin>$(GameFolder)\bin\Win64_Shipping_Client</GameBin>
+    <!-- Coop's client module: Common.dll (MessageBroker, INetwork, IMessage) and the protobuf-net build
+         Coop ships. Not copied (Private=false): the game loads Coop's own copies. -->
+    <CoopBin Condition="'$(CoopBin)' == ''">$(GameFolder)\Modules\Coop\bin\Win64_Shipping_Client</CoopBin>
   </PropertyGroup>
   <ItemGroup>
     <None Remove="Build.cmd;README.txt" />
+    <!-- tests\WireFormat is its own console project; keep it out of the module build. -->
+    <Compile Remove="tests\**\*.cs" />
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net472" Version="1.0.3" PrivateAssets="all" />
     <Reference Include="0Harmony"><HintPath>$(HarmonyFolder)\bin\Win64_Shipping_Client\0Harmony.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="TaleWorlds.Library"><HintPath>$(GameBin)\TaleWorlds.Library.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="TaleWorlds.Localization"><HintPath>$(GameBin)\TaleWorlds.Localization.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="TaleWorlds.Core"><HintPath>$(GameBin)\TaleWorlds.Core.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="TaleWorlds.CampaignSystem"><HintPath>$(GameBin)\TaleWorlds.CampaignSystem.dll</HintPath><Private>false</Private></Reference>
+    <!-- Kingdom derives from MBObjectBase, so the CampaignSystem members used here need this reference. -->
+    <Reference Include="TaleWorlds.ObjectSystem"><HintPath>$(GameBin)\TaleWorlds.ObjectSystem.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="TaleWorlds.MountAndBlade"><HintPath>$(GameBin)\TaleWorlds.MountAndBlade.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Common"><HintPath>$(CoopBin)\Common.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="protobuf-net"><HintPath>$(CoopBin)\protobuf-net.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="protobuf-net.Core"><HintPath>$(CoopBin)\protobuf-net.Core.dll</HintPath><Private>false</Private></Reference>
   </ItemGroup>
 </Project>
